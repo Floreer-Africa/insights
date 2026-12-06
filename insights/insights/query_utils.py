@@ -1,24 +1,51 @@
 # Copyright (c) 2025, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+import functools
+import re
 from collections.abc import Callable
 
 import frappe
 import sqlglot as sg
 import sqlparse
 
+# A native query is read by several checks on every build, and by the dashboard's
+# refusal check on every read. sqlparse takes about a tenth of a second for each
+# pass over a 20 KB query, so each answer below is kept per SQL text. They are
+# functions of the text alone, so a kept answer is never another reader's.
+SQL_TEXT_CACHE_SIZE = 64
+
+
+@functools.lru_cache(maxsize=SQL_TEXT_CACHE_SIZE)
+def strip_sql_comments(raw_sql: str) -> str:
+    """`raw_sql` without its comments."""
+    return sqlparse.format(raw_sql, strip_comments=True)
+
+
+@functools.lru_cache(maxsize=SQL_TEXT_CACHE_SIZE)
+def count_sql_statements(raw_sql: str) -> int:
+    """How many statements `raw_sql` holds, empty ones not counted."""
+    return len([stmt for stmt in sqlparse.parse(raw_sql) if stmt.tokens and stmt.value.strip()])
+
 
 def runs_stored_procedure(raw_sql: str) -> bool:
     """Whether a SQL query calls a stored procedure. A procedure runs as written,
     so the reader's permissions do not limit the tables it reads."""
-    return sqlparse.format(raw_sql, strip_comments=True).strip().lower().startswith("exec")
+    return strip_sql_comments(raw_sql).strip().lower().startswith("exec")
 
 
 def extract_sql_table_refs(raw_sql: str, dialect: sg.Dialect | None = None) -> list[frappe._dict]:
+    return [frappe._dict(ref) for ref in _sql_table_refs(raw_sql, dialect)]
+
+
+@functools.lru_cache(maxsize=SQL_TEXT_CACHE_SIZE)
+def _sql_table_refs(raw_sql: str, dialect: sg.Dialect | None) -> tuple[dict, ...]:
+    """The tables `raw_sql` reads, for `extract_sql_table_refs`, which hands out a
+    copy of each so no caller changes what is kept."""
     try:
-        parsed = sg.parse_one(sqlparse.format(raw_sql, strip_comments=True), dialect=dialect)
+        parsed = sg.parse_one(strip_sql_comments(raw_sql), dialect=dialect)
     except Exception:
-        return []  # nosemgrep - an unparseable query runs nothing, so it reads no table
+        return ()  # nosemgrep - an unparseable query runs nothing, so it reads no table
 
     table_refs = []
     seen_refs = set()
@@ -38,9 +65,9 @@ def extract_sql_table_refs(raw_sql: str, dialect: sg.Dialect | None = None) -> l
             continue
 
         seen_refs.add(ref_key)
-        table_refs.append(table_ref)
+        table_refs.append(dict(table_ref))
 
-    return table_refs
+    return tuple(table_refs)
 
 
 def fold_identifiers(raw_sql: str, dialect: sg.Dialect | None) -> str:
@@ -231,7 +258,7 @@ def table_reference(table_exp: sg.exp.Table) -> str:
     return f"{table_exp.db}.{table_exp.name}" if table_exp.db else table_exp.name
 
 
-def real_table_refs(parsed: sg.Expression) -> list[sg.exp.Table]:
+def real_table_refs(parsed: sg.exp.Expression) -> list[sg.exp.Table]:
     """Every table reference in a statement that names a real table. The
     permission check and the rewrite that replaces each reference both use it.
 
@@ -264,6 +291,62 @@ def real_table_refs(parsed: sg.Expression) -> list[sg.exp.Table]:
         return table.name in scopes[id(node)].cte_sources
 
     return [table for table in parsed.find_all(sg.exp.Table) if not is_cte(table)]
+
+
+# functions that run a query given as a string, or read a file or another database
+UNBOUND_READ_FUNCTION = re.compile(
+    # DuckDB
+    r"query|query_table|(postgres|mysql|sqlite)_(query|execute)|\w+_attach"
+    r"|read_\w+|\w+_scan\w*|glob|sniff_csv|parquet_\w+|iceberg_\w+"
+    # Postgres, with the tablefunc, dblink, adminpack and pageinspect extensions
+    r"|(query|table|cursor|schema|database)_to_xml\w*|ts_stat|ts_rewrite|crosstab\d*|connectby"
+    r"|dblink\w*|pg_read_\w+|pg_ls_\w+|pg_stat_file|pg_file_\w+|pg_logdir_ls|lo_\w+|get_raw_page"
+    # MariaDB, SQLite, ClickHouse, MSSQL
+    r"|load_file|load_extension|readfile|file|joinget\w*|dictget\w*"
+    r"|openrowset|openquery|opendatasource",
+    re.IGNORECASE,
+)
+
+
+# table functions that make rows from their arguments alone, as sqlglot types
+# them, and by name where a dialect leaves them untyped
+ROW_FUNCTIONS = (sg.exp.GenerateSeries, sg.exp.ExplodingGenerateSeries, sg.exp.JSONTable, sg.exp.Unnest)
+ROW_FUNCTION_NAME = re.compile(
+    r"generate_series|range|unnest|json_table|json_tree"
+    r"|jsonb?_(each|each_text|array_elements|array_elements_text|to_recordset)",
+    re.IGNORECASE,
+)
+
+
+def unbound_reads(parsed: sg.exp.Expression) -> list[str]:
+    """What `parsed` reads without naming a table, so no binding can replace it.
+
+    A FROM source such as DuckDB's `query_table('tabUser')`, or a function such
+    as Postgres' `query_to_xml('select ...')`, reads a table the binding never
+    sees. A FROM source that makes rows from its arguments, such as
+    `generate_series`, reads none.
+    """
+    sources = [
+        table.this.sql()
+        for table in parsed.find_all(sg.exp.Table)
+        if not isinstance(table.this, sg.exp.Identifier) and not makes_rows(table.this)
+    ]
+    functions = [
+        name
+        for func in parsed.find_all(sg.exp.Func)
+        if UNBOUND_READ_FUNCTION.fullmatch(name := function_name(func))
+    ]
+    return sources + functions
+
+
+def function_name(func: sg.exp.Func) -> str:
+    return func.name if isinstance(func, sg.exp.Anonymous) else func.sql_name()
+
+
+def makes_rows(source: sg.exp.Expression) -> bool:
+    return isinstance(source, ROW_FUNCTIONS) or (
+        isinstance(source, sg.exp.Anonymous) and bool(ROW_FUNCTION_NAME.fullmatch(source.name))
+    )
 
 
 def extract_query_deps_from_operations(operations: list) -> list[str]:
@@ -369,34 +452,44 @@ def table_references(operations) -> list[dict]:
 
 
 def sync_query_references(query_name: str, operations) -> None:
-    """Rebuild edge rows for *query_name* in Insights Query Reference.
+    """Make the edge rows of *query_name* in Insights Query Reference match the
+    tables and queries its operations read.
 
-    Deletes all existing outgoing edges for this query then inserts fresh
-    rows for every table and query reference found in operations.
+    Only the rows that changed are written, and each is deleted by name. A delete
+    by `query` would lock the gaps of that index, and two saves of neighbouring
+    queries would deadlock on them (#1147).
     """
     from frappe.model.document import bulk_insert
 
     ops = frappe.parse_json(operations) or []
+    wanted = {("Table", ref["data_source"], ref["table_name"], None) for ref in table_references(ops)}
+    wanted |= {("Query", None, None, dep) for dep in extract_query_deps_from_operations(ops)}
+
+    stale = []
+    for row in frappe.get_all(
+        "Insights Query Reference",
+        filters={"query": query_name},
+        fields=["name", "ref_type", "data_source", "table_name", "ref_query"],
+    ):
+        key = (row.ref_type, row.data_source or None, row.table_name or None, row.ref_query or None)
+        if key in wanted:
+            wanted.discard(key)
+        else:
+            stale.append(row.name)
+
+    if stale:
+        frappe.db.delete("Insights Query Reference", {"name": ["in", stale]})
 
     docs = []
-    for tbl in table_references(ops):
+    for ref_type, data_source, table_name, ref_query in sorted(wanted, key=str):
         ref = frappe.new_doc("Insights Query Reference")
         ref.name = frappe.generate_hash(length=10)
         ref.query = query_name
-        ref.ref_type = "Table"
-        ref.data_source = tbl["data_source"]
-        ref.table_name = tbl["table_name"]
+        ref.ref_type = ref_type
+        ref.data_source = data_source
+        ref.table_name = table_name
+        ref.ref_query = ref_query
         docs.append(ref)
-
-    for dep_query in extract_query_deps_from_operations(ops):
-        ref = frappe.new_doc("Insights Query Reference")
-        ref.name = frappe.generate_hash(length=10)
-        ref.query = query_name
-        ref.ref_type = "Query"
-        ref.ref_query = dep_query
-        docs.append(ref)
-
-    frappe.db.delete("Insights Query Reference", {"query": query_name})
     if docs:
         bulk_insert("Insights Query Reference", docs)
 
@@ -412,17 +505,34 @@ def query_operations(query_name: str, operations_by_name: dict[str, list] | None
     return frappe.db.get_value("Insights Query v3", query_name, "operations")
 
 
+def reachable_operations(queries) -> dict[str, list | None]:
+    """The stored operations of `queries` and of every query they read, by name.
+
+    One read per hop, for a caller that walks many queries. A name with no row
+    maps to None.
+    """
+    found: dict[str, list | None] = {}
+    frontier = {name for name in queries if name}
+    while frontier:
+        rows = frappe.get_all(
+            "Insights Query v3", filters={"name": ("in", list(frontier))}, fields=["name", "operations"]
+        )
+        found.update(dict.fromkeys(frontier))
+        found.update({row.name: row.operations for row in rows})
+        frontier = {name for row in rows for name in referenced_queries(row.operations)} - found.keys()
+    return found
+
+
 def get_direct_dependencies(query_name: str, operations_by_name: dict[str, list] | None = None) -> list[str]:
     """Return the query names this query directly depends on.
 
     Read from the query's own `operations`, not from `Insights Query Reference`.
-    A forward edge is already in the row, and the edge table is rebuilt by a
-    background job that runs after the save commits, so it lags every write.
+    A forward edge is already in the row.
 
     Only the edge table answers the reverse question - who references this query -
-    so `downstream_queries` reads it and lags one job. `get_lineage_graph` and
-    `get_last_execution_per_table` still read it forwards, where a report that
-    lags one job is the whole point of the index.
+    so `downstream_queries` reads it. `get_lineage_graph` and
+    `get_last_execution_per_table` still read it forwards, as reports over every
+    query.
     """
     if not query_name:
         return []
