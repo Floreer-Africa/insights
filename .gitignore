@@ -177,9 +177,10 @@ insights/public/frontend
 # by the Makefile's restore-spa-shells (PR-Foundry/framework#153). All three
 # siblings are regenerated, so none is tracked; only _insights.html was
 # ignored before, which left the other two showing as permanent repo dirt.
+insights/www/_insights.html
+# Insights before v3.50 builds wrote these, and a leftover one would stop `bench update`
 insights/www/insights.html
 insights/www/insights_v2.html
-insights/www/_insights.html
 .nyc_output
 coverage/
 
@@ -196,8 +197,3 @@ frontend/components.d.ts
 # Browser sessions and CSRF tokens the Playwright setup project writes
 frontend/e2e/.auth/
 scripts/
-
-# docs/projects links to the effort docs outside the repo. See docs/agents/issue-tracker.md.
-# These paths are local-only and are never committed.
-docs/projects
-docs/research/

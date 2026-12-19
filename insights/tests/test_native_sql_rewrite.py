@@ -1,8 +1,13 @@
+from unittest.mock import patch
+
 import frappe
 import ibis
+import ibis.expr.operations as ops
 import sqlglot as sg
+from frappe.model import optional_fields
 
 from insights.exceptions import QueryRefused
+from insights.insights.doctype.insights_data_source_v3 import data_warehouse
 from insights.insights.doctype.insights_data_source_v3.ibis_utils import IbisQueryBuilder
 from insights.insights.doctype.insights_data_source_v3.insights_data_source_v3 import db_connections
 from insights.insights.doctype.insights_table_v3.insights_table_v3 import InsightsTablev3, get_table_name
@@ -61,6 +66,20 @@ class TestNativeSQL(InsightsIntegrationTestCase):
                 for reference, table in tables.items()
             }
         return self.builder._replace_sql_tables(raw_sql, replace_map, dialect=self.dialect)
+
+    def sent_sql(self, raw_sql):
+        """The SQL a native query sends the database, as the user in effect reads it."""
+        operations = [{"type": "sql", "data_source": SITE_DB, "raw_sql": raw_sql}]
+        built = IbisQueryBuilder(self.make_query_doc(operations)).build()
+        return built.op().find(ops.SQLQueryResult)[0].query
+
+    def bound_references(self, sql):
+        """The tables the outermost query of `sql` reads through a binding, by
+        the name the query gives them. A binding's own subqueries, such as the
+        one that narrows its rows, are not counted."""
+        parsed = sg.parse_one(sql, dialect=self.dialect)
+        sources = [parsed.args["from_"], *(parsed.args.get("joins") or [])]
+        return sorted(source.this.alias for source in sources if isinstance(source.this, sg.exp.Subquery))
 
     def cte_names(self, sql):
         parsed = sg.parse_one(sql, dialect=self.dialect)
@@ -234,7 +253,7 @@ class TestNativeSQL(InsightsIntegrationTestCase):
     # @feature query.native-sql permissions.not-permitted-chart
     def test_a_reader_with_every_row_still_loses_a_column_they_may_not_read(self):
         """A reader who may read every row gets no `WHERE`. A held-back column
-        must still be removed."""
+        must still be removed, from every `*` that would return it."""
         reader = "native_sql_permlevel@test.com"
         create_user(reader, first_name="Native", last_name="Reader", roles="System Manager")
         self.addCleanup(delete_users, reader)
@@ -255,11 +274,49 @@ class TestNativeSQL(InsightsIntegrationTestCase):
         self.addCleanup(frappe.clear_cache, doctype="ToDo")
         self.addCleanup(frappe.delete_doc, "Property Setter", setter.name, force=True)
 
-        with as_user(reader), db_connections():
-            rows = self.run_native_sql("select * from `tabToDo` limit 1")
+        for raw_sql in (
+            "select * from `tabToDo` limit 1",
+            "select t.* from `tabToDo` t limit 1",
+            "select * from (select * from `tabToDo`) x limit 1",
+        ):
+            with self.subTest(raw_sql), as_user(reader), db_connections():
+                rows = self.run_native_sql(raw_sql)
+                self.assertIn("description", rows.columns)
+                self.assertNotIn("status", rows.columns)
 
-        self.assertIn("description", rows.columns)
-        self.assertNotIn("status", rows.columns)
+    # @feature query.native-sql permissions.site-user-permissions
+    def test_a_table_is_read_as_written_only_where_its_binding_changes_nothing(self):
+        """A binding that adds no `WHERE` and leaves out no column reads what the
+        table does, so the database is handed the table as written. A binding
+        that leaves out a column is kept whatever the query names, and so is the
+        binding of a reader whose rows are narrowed."""
+        every_row = "native_sql_every_row@test.com"
+        narrowed = "native_sql_narrowed@test.com"
+        create_user(every_row, first_name="Native", last_name="Every Row", roles="System Manager")
+        create_user(narrowed, first_name="Native", last_name="Narrowed", roles="Insights User")
+        self.addCleanup(delete_users, every_row, narrowed)
+
+        queries = {
+            "select count(*) as n from `tabToDo`": ["tabToDo"],
+            "select t.priority, count(*) as n from `tabToDo` t group by t.priority": ["t"],
+            "select * from `tabToDo` limit 1": ["tabToDo"],
+            "select t.name from `tabToDo` t natural join `tabToDo` t2": ["t", "t2"],
+        }
+        # Frappe v16 took `_comments` out of `optional_fields`, so every binding
+        # leaves it out. Put back, the reader may read every column of `ToDo`
+        with patch("frappe.model.optional_fields", (*optional_fields, "_comments")):
+            for raw_sql in queries:
+                with self.subTest(raw_sql, held_back=None), as_user(every_row), db_connections():
+                    self.assertEqual(self.bound_references(self.sent_sql(raw_sql)), [])
+
+            with as_user(narrowed), db_connections():
+                sent = self.sent_sql("select count(*) as n from `tabToDo`")
+            self.assertEqual(self.bound_references(sent), ["tabToDo"])
+
+            self.make_status_permlevel()
+            for raw_sql, references in queries.items():
+                with self.subTest(raw_sql, held_back="status"), as_user(every_row), db_connections():
+                    self.assertEqual(self.bound_references(self.sent_sql(raw_sql)), references)
 
     # @feature query.native-sql permissions.site-user-permissions
     def test_a_reader_narrowed_by_rows_runs_native_sql_on_the_data_store(self):
@@ -269,7 +326,13 @@ class TestNativeSQL(InsightsIntegrationTestCase):
         create_user(reader, first_name="Native", last_name="Rows", roles="Insights User")
         self.addCleanup(delete_users, reader)
 
-        with as_user(reader), db_connections():
+        # the queue is the boundary: a real import job would outlive this test and
+        # move the state later tests read
+        with (
+            as_user(reader),
+            db_connections(),
+            patch.object(data_warehouse, "enqueue_warehouse_table_import"),
+        ):
             rows = self.run_native_sql(
                 "select status, count(*) as todos from tabToDo group by status", use_live_connection=0
             )
@@ -489,6 +552,16 @@ class TestNativeSQL(InsightsIntegrationTestCase):
                 "select orders.id from sales.orders join finance.orders on true", "postgres"
             )
 
+    # @feature query.native-sql-one-statement
+    def test_a_table_function_is_refused(self):
+        # it names no table, so no binding replaces it: on the data store DuckDB
+        # reads the stored copy whole
+        for raw_sql in ("select * from query('select 1 as one')", "select * from query_table('tabUser')"):
+            with self.subTest(raw_sql=raw_sql), self.assertRaises(QueryRefused):
+                self.builder._validate_native_sql(
+                    raw_sql, use_live_connection=False, data_source=self.data_source, dialect=self.dialect
+                )
+
     # @feature query.native-sql-schema-qualified
     def test_an_alias_spelled_as_a_full_table_name_is_refused(self):
         # the rewrite would alias `sales.orders` as `"sales.orders"` too
@@ -583,6 +656,62 @@ class TestNativeSQL(InsightsIntegrationTestCase):
         )
         data_source.name = "native_sql_postgres"
         return data_source
+
+    # @feature query.native-sql-one-statement
+    def test_a_table_function_that_makes_rows_from_its_arguments_is_accepted(self):
+        # v3 ran these: a date spine, rows from a JSON column, a list of values
+        for dialect, raw_sql in (
+            (
+                "postgres",
+                """select d::date as day, count(so.name) from generate_series('2026-01-01'::date,
+                '2026-03-31'::date, interval '1 day') as d left join "tabSales Order" so
+                on so.transaction_date = d::date group by 1""",
+            ),
+            ("postgres", "select x from unnest(array['Open', 'Closed']) as u(x)"),
+            ("postgres", """select e->>'item' from "tabToDo", jsonb_array_elements('[]'::jsonb) as e"""),
+            (
+                "mysql",
+                """select jt.item from tabToDo, json_table('[{"item": "a"}]', '$[*]'
+                columns (item varchar(140) path '$.item')) as jt""",
+            ),
+            ("mysql", "select * from (values (1, 'Open'), (2, 'Closed')) as v(id, status)"),
+            ("duckdb", "select range as n from range(10)"),
+            ("sqlite", "select value from json_each('[1, 2]')"),
+        ):
+            with self.subTest(raw_sql=raw_sql):
+                self.builder._validate_native_sql(
+                    raw_sql, use_live_connection=True, data_source=self.data_source, dialect=dialect
+                )
+
+    # @feature query.native-sql
+    def test_json_table_runs_on_the_site_database(self):
+        rows = self.run_native_sql(
+            """select jt.status from json_table('[{"status": "Open"}, {"status": "Closed"}]', '$[*]'
+            columns (status varchar(140) path '$.status')) as jt"""
+        )
+        self.assertEqual(list(rows["status"]), ["Open", "Closed"])
+
+    # @feature query.native-sql-one-statement
+    def test_a_function_that_runs_a_query_is_refused(self):
+        # the query it runs is a string, so no binding replaces the table it reads
+        for dialect, raw_sql in (
+            ("postgres", """select query_to_xml('select * from "tabUser"', true, true, '')"""),
+            ("postgres", """select ts_stat('select to_tsvector(email) from "tabUser"')"""),
+            ("postgres", """select ts_rewrite(to_tsquery('a'), 'select * from "tabUser"')"""),
+            ("postgres", """select * from crosstab('select * from "tabUser"') as ct(a text)"""),
+            ("postgres", "select pg_catalog.pg_read_file('postgresql.conf')"),
+            ("postgres", "select pg_stat_file('postgresql.conf')"),
+            ("mysql", "select load_file('/etc/passwd')"),
+            ("sqlite", "select readfile('/etc/passwd')"),
+            ("sqlite", "select load_extension('fileio')"),
+            ("duckdb", "select parquet_metadata('x.parquet')"),
+            ("duckdb", "select sniff_csv('x.csv')"),
+            ("duckdb", "select * from postgres_query('db', 'select 1')"),
+        ):
+            with self.subTest(raw_sql=raw_sql), self.assertRaises(QueryRefused):
+                self.builder._validate_native_sql(
+                    raw_sql, use_live_connection=True, data_source=self.data_source, dialect=dialect
+                )
 
     # --- the format button ---
 
