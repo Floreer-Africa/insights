@@ -1,7 +1,10 @@
 import json
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
+from frappe.handler import execute_cmd
+from frappe.utils import set_request
 
 from insights.api.view import (
     download_chart_rows,
@@ -12,7 +15,6 @@ from insights.api.view import (
     get_dashboards,
     get_filter_values,
 )
-from insights.insights.doctype.insights_dashboard_v3.insights_dashboard_v3 import preview_versions
 from insights.insights.doctype.insights_data_source_v3.insights_data_source_v3 import db_connections
 from insights.not_permitted import NotPermitted
 from insights.permission_user import permission_user, permission_user_for
@@ -23,6 +25,8 @@ from insights.tests.factories import DT, as_user, create_user, delete_users, del
 OWNER = "view_api_owner@test.com"
 # has no Insights role and reads content through its visibility level
 DESK_USER = "view_api_desk_user@test.com"
+# has no role at all, so Frappe makes them a Website User
+PORTAL_USER = "view_api_portal_user@test.com"
 # has an Insights role, but no access to the owner's content
 OUTSIDER = "view_api_outsider@test.com"
 # owns nothing. A shipped workbook belongs to whoever ran migrate, so a site's
@@ -91,6 +95,22 @@ def table_config():
     }
 
 
+@contextmanager
+def as_http_request():
+    """`execute_cmd` validates the HTTP method, so fake a request. One left behind
+    would make the rate limiter count the calls of every later test."""
+    request_was = getattr(frappe.local, "request", None)
+    set_request(method="POST")
+    try:
+        yield
+    finally:
+        if request_was is None:
+            # not None: Frappe asks whether there is a request at all
+            del frappe.local.request
+        else:
+            frappe.local.request = request_was
+
+
 class TestViewAPI(InsightsIntegrationTestCase):
     SAVEPOINT = "test_view_api"
 
@@ -103,6 +123,7 @@ class TestViewAPI(InsightsIntegrationTestCase):
         create_user(OWNER, first_name="View", last_name="Owner", roles="Insights User")
         create_user(OUTSIDER, first_name="View", last_name="Outsider", roles="Insights User")
         create_user(DESK_USER, first_name="View", last_name="Desk User")
+        create_user(PORTAL_USER, first_name="View", last_name="Portal User", user_type="Website User")
         create_user(ADMIN, first_name="View", last_name="Admin", roles=["Insights User", "System Manager"])
 
         # the two differ in priority, so a filter on it leaves one of them
@@ -129,7 +150,7 @@ class TestViewAPI(InsightsIntegrationTestCase):
             "ToDo", filters={"description": ["like", f"%{TODO_PREFIX}%"]}, pluck="name"
         ):
             frappe.delete_doc("ToDo", todo, force=True, ignore_permissions=True)
-        delete_users(OWNER, OUTSIDER, DESK_USER, ADMIN)
+        delete_users(OWNER, OUTSIDER, DESK_USER, PORTAL_USER, ADMIN)
 
     # fixtures
 
@@ -1121,6 +1142,23 @@ class TestViewAPI(InsightsIntegrationTestCase):
         self.assertEqual(dashboards[listed.name].route, listed.route)
         self.assertNotIn(private.name, dashboards)
 
+    # @feature permissions.reader-app permissions.non-insights-user
+    def test_a_website_user_calls_the_readers_endpoints_and_no_other(self):
+        """Frappe v17 refuses a Website User each method that does not let them in.
+        Older Frappe has no such refusal, and there the role check gives its own."""
+        _, _, listed = self.make_content(visibility="Everyone", title="View API Listed Dashboard")
+        refusal = getattr(frappe, "WebsiteUserNotAllowedError", frappe.PermissionError)
+
+        with as_http_request(), as_user(PORTAL_USER):
+            self.assertEqual(execute_cmd("insights.api.get_user_info")["user_id"], PORTAL_USER)
+            names = [dashboard.name for dashboard in execute_cmd("insights.api.view.get_dashboards")]
+            self.assertIn(listed.name, names)
+            for method in ("get_dashboard_preview", "get_dashboard_image"):
+                frappe.is_whitelisted(frappe.get_attr(f"insights.api.view.{method}"))
+
+            with self.assertRaises(refusal):
+                execute_cmd("insights.api.dashboards.get_dashboards")
+
     # @feature permissions.reader-app
     def test_a_reader_does_not_list_a_dashboard_on_which_no_chart_would_run(self):
         """Opening it would only say No Access."""
@@ -1144,12 +1182,7 @@ class TestViewAPI(InsightsIntegrationTestCase):
         _, _, listed = self.make_content(visibility="Everyone", title="View API Card Dashboard")
         _, _, public = self.make_content(visibility="Public", title="View API Public Card Dashboard")
         for dashboard in (listed, public):
-            frappe.db.set_value(
-                DT.DASHBOARD,
-                dashboard.name,
-                "preview_image",
-                f"/private/files/x.jpeg?{preview_versions([dashboard.name])[dashboard.name]}",
-            )
+            frappe.db.set_value(DT.DASHBOARD, dashboard.name, "preview_image", "/private/files/x.jpeg?ab12")
 
         with as_user(DESK_USER):
             cards = {dashboard.name: dashboard for dashboard in get_dashboards()}
@@ -1163,7 +1196,7 @@ class TestViewAPI(InsightsIntegrationTestCase):
         self.assertIsNone(card.preview_image)
         self.assertEqual(
             cards[public.name].preview_image,
-            f"/api/method/insights.api.view.get_dashboard_preview?dashboard={public.name}&v={preview_versions([public.name])[public.name]}",
+            f"/api/method/insights.api.view.get_dashboard_preview?dashboard={public.name}&v=ab12",
         )
 
     # @feature permissions.denied-says-no-access

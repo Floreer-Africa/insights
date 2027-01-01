@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from decimal import Decimal
@@ -18,6 +19,7 @@ import frappe
 import frappe.app
 import ibis
 import pandas as pd
+import psycopg
 import pyarrow as pa
 from duckdb import ConversionException, IOException
 from frappe.utils import add_to_date
@@ -45,6 +47,7 @@ from insights.insights.doctype.insights_data_source_v3.data_warehouse import (
     WarehouseTableWriter,
     data_store_pool,
     execute_warehouse_table_import,
+    get_warehouse_schema_name,
     import_job_id,
 )
 from insights.insights.doctype.insights_data_source_v3.ibis_utils import execute_ibis_query
@@ -61,6 +64,7 @@ from insights.tests.factories import (
     UUID_DOCTYPE,
     as_user,
     create_test_query,
+    create_test_user,
     create_test_workbook,
     create_uuid_doctype,
     delete_uuid_doctype,
@@ -69,6 +73,8 @@ from insights.tests.factories import (
 )
 
 GiB = 1024**3
+# a PostgreSQL the tests may write to, from site config
+TEST_POSTGRES = "insights_test_postgres"
 
 
 def web_tier_of(workers, timeout=120):
@@ -142,6 +148,71 @@ class TestWarehouse(InsightsIntegrationTestCase):
         rows = db.table(table_name).order_by("id").execute()
         rows["modified"] = rows["modified"].dt.strftime("%Y-%m-%d %H:%M:%S")
         return rows.to_dict("records")
+
+    # @feature data-store.import-table
+    def test_only_unfinished_import_table_is_in_progress(self):
+        user = create_test_user("warehouse_import@example.com", role="Insights Admin")
+        table = WarehouseTable("import_progress_source", "import_progress_table")
+        importer = WarehouseTableImporter(table)
+        log = frappe.new_doc("Insights Table Import Log")
+        log.data_source = table.data_source
+        log.table_name = table.table_name
+        log.status = "In Progress"
+        log.started_at = datetime(2026, 1, 1, 12, 0)
+
+        with self.as_user(user.name):
+            self.assertFalse(importer.import_in_progress())
+            log.db_insert()
+            # a later commit keeps the row, and the schedule tests count it as a running import
+            self.addCleanup(frappe.db.delete, log.doctype, {"name": log.name})
+            cases = (
+                (table.data_source, table.table_name, "In Progress", None, True),
+                (table.data_source, table.table_name, "In Progress", datetime(2026, 1, 1, 12, 1), False),
+                (table.data_source, table.table_name, "Completed", None, False),
+                (table.data_source, table.table_name, "Failed", None, False),
+                ("other_import_source", table.table_name, "In Progress", None, False),
+                (table.data_source, "other_import_table", "In Progress", None, False),
+            )
+            for data_source, table_name, status, ended_at, in_progress in cases:
+                with self.subTest(
+                    data_source=data_source, table_name=table_name, status=status, ended_at=ended_at
+                ):
+                    log.update(
+                        {
+                            "data_source": data_source,
+                            "table_name": table_name,
+                            "status": status,
+                            "ended_at": ended_at,
+                        }
+                    )
+                    log.db_update()
+                    self.assertEqual(importer.import_in_progress(), log.name if in_progress else None)
+
+    # @feature data-store.import-table
+    def test_a_table_saves_with_its_columns_parsed_as_postgresql_returns_them(self):
+        columns = [{"name": "id", "type": "Integer"}]
+        table = frappe.get_doc(
+            {
+                "doctype": "Insights Table v3",
+                "data_source": "Site DB",
+                "table": "parsed_columns_table",
+                "label": "parsed_columns_table",
+            }
+        ).insert(ignore_permissions=True)
+        self.addCleanup(frappe.db.delete, table.doctype, {"name": table.name})
+
+        table.columns = columns
+        table.save(ignore_permissions=True)
+
+        stored = frappe.db.get_value(table.doctype, table.name, "columns")
+        self.assertEqual(frappe.parse_json(stored), columns)
+
+    # @feature data-store.import-table
+    def test_a_table_is_read_by_someone_who_may_not_see_its_columns(self):
+        table = frappe.new_doc("Insights Table v3")
+        # what Frappe does to a field above its reader's permission level
+        del table.columns
+        self.assertIsNone(table.as_dict().get("columns"))
 
     # @feature data-store.import-table
     def test_writer_replace_mode(self):
@@ -782,6 +853,113 @@ finally:
             data_warehouse.yield_data_store_slot()
             data_warehouse.take_data_store_slot()
             self.assertEqual(data_warehouse.get_data_store_time_limit(), 40)
+
+    @contextmanager
+    def store_held_by_a_writer(self, hold_seconds):
+        """Another process holds the store, as an import does while it commits."""
+        with tempfile.TemporaryDirectory(prefix="insights_lock_test_") as tmpdir:
+            path = str(Path(tmpdir) / "warehouse.duckdb")
+            open_local_duckdb(path, read_only=False).disconnect()
+            writer = subprocess.Popen(
+                [sys.executable, "-c", HOLD_WRITE_LOCK, path, str(hold_seconds)],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertEqual(writer.stdout.readline().strip(), "held")
+                with patch.object(insights.warehouse, "get_db_path", return_value=path):
+                    yield
+            finally:
+                self.close_store()
+                writer.kill()
+                writer.communicate()
+
+    # @feature data-store.read-lock data-store.query-slots
+    def test_a_request_waits_for_a_writer_without_a_slot_then_reads_the_store(self):
+        sleep, held_while_waiting = time.sleep, []
+
+        def watched_sleep(seconds):
+            held_while_waiting.append((self.holders(), len(data_warehouse._process_slot._holders)))
+            sleep(seconds)
+
+        with (
+            self.store_held_by_a_writer(hold_seconds=1),
+            patch.object(data_warehouse, "READ_LOCK_WAIT", 30),
+            self.request(),
+        ):
+            with patch.object(time, "sleep", watched_sleep):
+                db = insights.warehouse.db
+            self.assertEqual(db.sql("select 42 as answer").execute()["answer"].tolist(), [42])
+            self.assertEqual(len(self.holders()), 1)
+
+        self.assertTrue(held_while_waiting, "the read did not wait for the writer")
+        self.assertEqual([held for held in held_while_waiting if held != ([], 0)], [])
+
+    # @feature data-store.read-lock data-store.query-slots
+    def test_a_request_that_a_writer_outlasts_is_answered_busy_and_holds_no_slot(self):
+        with (
+            self.store_held_by_a_writer(hold_seconds=30),
+            patch.object(data_warehouse, "READ_LOCK_WAIT", 0.5),
+            patch.object(frappe, "log_error") as log_error,
+            self.request(),
+        ):
+            start = time.monotonic()
+            with self.assertRaises(frappe.ServiceUnavailableError) as busy:
+                insights.warehouse.get_table("Site DB", "tabToDo").get_ibis_table()
+            waited = time.monotonic() - start
+            retry_after = frappe.local.response_headers.get("Retry-After")
+            held = (self.holders(), len(data_warehouse._process_slot._holders))
+            # a REST API source reads its tables from the same file
+            source = frappe.new_doc("Insights Data Source v3", type="REST API", schema="held_source")
+            with self.assertRaises(frappe.ServiceUnavailableError):
+                source._get_ibis_backend()
+
+        self.assertGreaterEqual(waited, 0.5)
+        self.assertEqual((busy.exception.http_status_code, retry_after), (503, "2"))
+        self.assertEqual(held, ([], 0))
+        log_error.assert_not_called()
+
+    # @feature data-store.read-lock
+    def test_a_request_is_answered_busy_at_once_when_enough_others_wait_for_the_writer(self):
+        with (
+            self.store_held_by_a_writer(hold_seconds=30),
+            patch.object(data_warehouse, "READ_LOCK_WAIT", 20),
+            patch.object(data_warehouse, "data_store_slots", return_value=1),
+            self.request(),
+        ):
+            waiters = data_warehouse.read_lock_waiters()
+            place = waiters.acquire()
+            start = time.monotonic()
+            try:
+                with self.assertRaises(frappe.ServiceUnavailableError):
+                    insights.warehouse.db
+            finally:
+                waiters.release(place)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertEqual(waiters.holders(), [])
+
+    # @feature data-store.read-lock
+    def test_a_background_job_waits_for_a_writer_longer_than_a_request_does(self):
+        with self.store_held_by_a_writer(hold_seconds=1), patch.object(data_warehouse, "READ_LOCK_WAIT", 0):
+            rows = insights.warehouse.db.sql("select 42 as answer").execute()
+
+        self.assertEqual(rows["answer"].tolist(), [42])
+
+    # @feature data-store.read-lock
+    def test_a_store_that_is_not_a_duckdb_file_fails_at_once_with_its_own_error(self):
+        with tempfile.TemporaryDirectory(prefix="insights_not_a_store_test_") as tmpdir, self.request():
+            store = Path(tmpdir) / "store.duckdb"
+            store.write_bytes(b"not a database" * 1000)
+            with (
+                patch.object(insights.warehouse, "get_db_path", return_value=str(store)),
+                patch.object(data_warehouse, "READ_LOCK_WAIT", 30),
+            ):
+                start = time.monotonic()
+                with self.assertRaises(IOException) as failed:
+                    insights.warehouse.db
+
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertIn("not a valid DuckDB database", str(failed.exception))
 
     # @feature data-store.query-slots
     def test_a_background_job_reads_the_store_without_a_slot(self):
@@ -1498,6 +1676,105 @@ class TestUUIDNameImport(InsightsIntegrationTestCase):
         self.assert_stored_as_source()
 
 
+# CI always has one, so there it errors rather than skips
+@unittest.skipUnless(
+    frappe.conf.get(TEST_POSTGRES) or os.environ.get("CI"),
+    f"set {TEST_POSTGRES} to a PostgreSQL connection string to run",
+)
+class TestPostgresUUIDImport(InsightsIntegrationTestCase):
+    """A PostgreSQL table with a `uuid` column imports to the data store with its values as text."""
+
+    TABLE = "insights_test_uuid_rows"
+    TITLE = "Test PostgreSQL UUID"
+
+    @classmethod
+    def before_class(cls):
+        cls.source = psycopg.connect(frappe.conf.get(TEST_POSTGRES), autocommit=True)
+        cls.addClassCleanup(cls.source.close)
+        cls.addClassCleanup(cls.source.execute, f"DROP TABLE IF EXISTS {cls.TABLE}")
+        cls.source.execute(f"DROP TABLE IF EXISTS {cls.TABLE}")
+        cls.source.execute(
+            f"CREATE TABLE {cls.TABLE} (id uuid PRIMARY KEY, title text, modified timestamp NOT NULL)"
+        )
+        cls.addClassCleanup(cls.delete_data_source)
+        # a run that stopped before its cleanup left one behind
+        cls.delete_data_source()
+        doc = frappe.get_doc(
+            {
+                "doctype": "Insights Data Source v3",
+                "title": cls.TITLE,
+                "database_type": "PostgreSQL",
+                "connection_string": frappe.conf.get(TEST_POSTGRES),
+            }
+        ).insert(ignore_permissions=True)
+        cls.data_source = doc.name
+        cls.table_doc = get_table_name(cls.data_source, cls.TABLE)
+        frappe.db.commit()  # nosemgrep - the import reads the source and its settings on their own connections
+
+    @classmethod
+    def delete_data_source(cls):
+        for name in frappe.get_all("Insights Data Source v3", {"title": cls.TITLE}, pluck="name"):
+            frappe.db.delete("Insights Table Import Log", {"data_source": name})
+            frappe.db.delete("Insights Table v3", {"data_source": name})
+            frappe.delete_doc("Insights Data Source v3", name, force=True, ignore_permissions=True)
+        frappe.db.commit()  # nosemgrep - the import commits its logs, so undoing them must commit too
+
+    def before_test(self):
+        tmpdir = tempfile.mkdtemp(prefix="insights_postgres_uuid_test_")
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        self.path = str(Path(tmpdir) / "store.duckdb")
+        self.enterContext(patch.object(insights.warehouse, "get_db_path", return_value=self.path))
+        self.enterContext(patch.object(insights, "create_toast"))
+        self.enterContext(patch("frappe.utils.telemetry.capture"))
+        insights.db_connections.pop("insights", None)
+        self.source.execute(f"TRUNCATE {self.TABLE}")
+
+    def add_rows(self, *titles, modified):
+        for title in titles:
+            self.source.execute(
+                f"INSERT INTO {self.TABLE} VALUES (gen_random_uuid(), %s, %s)", (title, modified)
+            )
+
+    def run_import(self):
+        WarehouseTableImporter(WarehouseTable(self.data_source, self.TABLE)).start_import()
+
+    def assert_stored_as_source(self):
+        source = self.source.execute(f"SELECT id::text, title FROM {self.TABLE} ORDER BY 1").fetchall()
+        db = open_local_duckdb(self.path)
+        try:
+            schema = get_warehouse_schema_name(self.data_source)
+            self.assertTrue(db.table(self.TABLE, database=schema).schema()["id"].is_uuid())
+            stored = db.raw_sql(f"SELECT id::VARCHAR, title FROM {schema}.{self.TABLE} ORDER BY 1").fetchall()
+        finally:
+            db.disconnect()
+        self.assertEqual(stored, source)
+
+    # @feature data-store.import-table
+    def test_a_postgres_table_with_a_uuid_key_imports_and_updates_by_it(self):
+        self.add_rows("a", "b", "c", modified="2026-02-01 10:00:00")
+        frappe.db.set_value(DT.TABLE, self.table_doc, {"sync_mode": "Full", "row_limit": 0})
+        self.run_import()
+        self.assert_stored_as_source()
+
+        # an upsert matches the stored rows by their uuid
+        frappe.db.set_value(
+            DT.TABLE,
+            self.table_doc,
+            {
+                "sync_mode": "Incremental",
+                "sync_strategy": "Update or Insert",
+                "sync_cursor_column": "modified",
+                "sync_primary_key_column": "id",
+            },
+        )
+        self.source.execute(
+            f"UPDATE {self.TABLE} SET title = 'b2', modified = '2026-02-02 10:00:00' WHERE title = 'b'"
+        )
+        self.add_rows("d", modified="2026-02-02 10:00:00")
+        self.run_import()
+        self.assert_stored_as_source()
+
+
 class TestIncrementalImport(InsightsIntegrationTestCase):
     """An incremental import copies each source row once, from Sync From on."""
 
@@ -1593,7 +1870,7 @@ class TestIncrementalImport(InsightsIntegrationTestCase):
 
     # @feature data-store.import-cursor
     def test_a_row_is_copied_once_when_another_writer_holds_the_store_after_the_commit(self):
-        with self.another_writer_after_each_commit():
+        with self.another_writer_after_each_commit(), patch.object(data_warehouse, "JOB_READ_LOCK_WAIT", 0):
             self.run_import(["a", "b"])
         self.run_import(["a", "b", "c"])
 
@@ -1752,6 +2029,16 @@ class TestIncrementalImport(InsightsIntegrationTestCase):
             self.run_import(["a", "b", "c", "d", "e"], [None, None, None, "2026-02-01", "2026-02-02"])
 
         self.assertEqual(self.stored_names(), ["a", "b", "c", "d", "e"])
+
+    # @feature data-store.import-table
+    def test_a_full_import_of_a_table_without_a_creation_or_timestamp_column_copies_every_row(self):
+        frappe.db.set_value("Insights Table v3", self.table_doc, "sync_mode", "Full")
+        with patch.object(WarehouseTableImporter, "calculate_batch_size", return_value=2):
+            self.import_source(pd.DataFrame({"name": ["a", "b", "c", "d", "e"]}))
+
+        self.assertEqual(self.stored_names(), ["a", "b", "c", "d", "e"])
+        log = frappe.get_last_doc("Insights Table Import Log", {"table_name": self.TABLE})
+        self.assertEqual((log.status, log.rows_imported), ("Completed", 5))
 
     @contextmanager
     def commit_running_out_of_memory(self, times):

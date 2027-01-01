@@ -242,6 +242,8 @@ default_log_clearing_doctypes = {
 # -------
 
 before_tests = "insights.tests.utils.before_tests"
+# the fixtures name users by their email; a test about other IDs asks for one (frappe#47933)
+email_as_user_id_in_tests = True
 
 # Overriding Methods
 # ------------------------------
@@ -309,3 +311,7 @@ standard_queries = {
 # Expose method source code through the API discovery endpoints. Safe for open
 # source apps and helps API clients understand what a method does.
 expose_discovery_source = True
+
+# From Frappe v17, refuse Website Users every method here that sets neither
+# `allow_website_user` nor `allow_guest`. Older Frappe ignores it.
+enforce_website_user_check = True
