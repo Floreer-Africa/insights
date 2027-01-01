@@ -3,15 +3,19 @@
 
 import pathlib
 from contextlib import contextmanager, suppress
+from typing import TYPE_CHECKING
 
 import chardet
 import frappe
-import pandas as pd
 from frappe.model.base_document import BaseDocument
+from frappe.query_builder.functions import Cast_
 from frappe.website.page_renderers.template_page import TemplatePage
 
 from insights.compat import ServiceUnavailableError
 from insights.hooks import insights_path
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def get_app_url(path: str = "") -> str:
@@ -98,6 +102,31 @@ def deep_convert_dict_to_dict(d):
     return d
 
 
+def json_like(column, pattern: str):
+    """`column LIKE pattern` for a JSON column.
+
+    PostgreSQL has no LIKE on `json`, so the column is matched as text. Frappe filters cast it
+    only from frappe#42794 on, so a JSON column is filtered with this and `frappe.qb`. The match
+    is case-sensitive on both databases, as MariaDB's JSON collation is binary.
+    """
+    return Cast_(column, "varchar").like(pattern)
+
+
+def json_text(value) -> str:
+    """A JSON column's value as text. PostgreSQL's driver returns a `json` column parsed."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else frappe.as_json(value)
+
+
+def full_names(users) -> dict[str, str]:
+    """The full name of each of `users`, in one query. A user without one is named by their ID."""
+    if not users:
+        return {}
+    rows = frappe.get_all("User", filters={"name": ("in", list(users))}, fields=["name", "full_name"])
+    return {row.name: row.full_name or row.name for row in rows}
+
+
 def refuse_delete_while_linked(doc, taken: tuple[str, ...]) -> None:
     """Refuse a delete frappe's link check will refuse, before `on_trash` changes anything.
 
@@ -145,15 +174,19 @@ def log_failed_execution(sql=None, query_name=None, data_store=False, cache=None
 
     The log's table is MyISAM, so the row outlives the rollback of the request
     that failed. A run the concurrency limit turned away never ran, and the
-    client retries it, so it is not kept. Nor is a run its reader stopped.
+    client retries it, so it is not kept. Nor is a run its reader stopped. One a
+    writer's lock refused is kept, though it is answered busy too.
     """
     from insights.exceptions import QueryCancelled
+    from insights.insights.doctype.insights_data_source_v3.connectors.duckdb import refused_by_writer
 
     try:
         yield
-    except (ServiceUnavailableError, QueryCancelled):
+    except QueryCancelled:
         raise
     except Exception as e:
+        if isinstance(e, ServiceUnavailableError) and not refused_by_writer(e):
+            raise
         with suppress(Exception):  # nosemgrep - the run's own error is the one to raise
             create_execution_log(sql, query_name=query_name, data_store=data_store, cache=cache, error=e)
         raise
@@ -193,6 +226,8 @@ def anonymize_data(df, columns_to_anonymize, prefix_by_column=None):
     Returns:
         pandas.DataFrame: The DataFrame with the anonymized data.
     """
+    import pandas as pd
+
     for column in columns_to_anonymize:
         codes = pd.factorize(df[column])[0] + 1
         prefix = prefix_by_column[column] if prefix_by_column else column
@@ -221,7 +256,7 @@ def quote_formula(value):
     return value
 
 
-def as_text(df: pd.DataFrame) -> pd.DataFrame:
+def as_text(df: "pd.DataFrame") -> "pd.DataFrame":
     """Return the frame with every cell safe to write to a sheet.
 
     Values only. A header is the alias the query's author chose, and rewriting
@@ -230,7 +265,9 @@ def as_text(df: pd.DataFrame) -> pd.DataFrame:
     return df.map(quote_formula)
 
 
-def xls_to_df(file_path: str) -> list[pd.DataFrame]:
+def xls_to_df(file_path: str) -> "list[pd.DataFrame]":
+    import pandas as pd
+
     file_extension = file_path.split(".")[-1].lower()
     if file_extension != "xlsx" or file_extension != "xls":
         frappe.throw(f"Unsupported file extension: {file_extension}")

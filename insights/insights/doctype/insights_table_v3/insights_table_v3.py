@@ -18,7 +18,7 @@ import insights
 from insights import not_permitted, user_permissions
 from insights.exceptions import TableNotStored
 from insights.permission_user import get_permission_user
-from insights.utils import InsightsDataSourcev3
+from insights.utils import InsightsDataSourcev3, json_text
 
 
 class InsightsTablev3(Document):
@@ -51,6 +51,14 @@ class InsightsTablev3(Document):
 
     def autoname(self):
         self.name = get_table_name(self.data_source, self.table)
+
+    def get_valid_dict(self, *args, **kwargs):
+        # PostgreSQL returns a `json` column parsed, and a save refuses a list.
+        # `get`: Frappe removes the attribute for a reader who lacks its permission level
+        columns = self.get("columns")
+        if isinstance(columns, list):
+            self.columns = frappe.as_json(columns)
+        return super().get_valid_dict(*args, **kwargs)
 
     def validate(self):
         if not croniter.is_valid(self.sync_schedule):
@@ -346,7 +354,7 @@ def get_stored_columns(
     for table in tables:
         if not table.columns:
             continue
-        if needle and needle not in table.columns.lower():
+        if needle and needle not in json_text(table.columns).lower():
             continue
         if not check_table_permission(table.data_source, table.table, user=user, raise_error=False):
             continue

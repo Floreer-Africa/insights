@@ -24,6 +24,7 @@ import frappe
 from frappe import _
 from frappe.rate_limiter import rate_limit
 
+from insights.compat import ALLOW_WEBSITE_USER
 from insights.insights.doctype.insights_chart_v3.chart_drill import (
     asks_for_rows,
     drill_data,
@@ -35,7 +36,6 @@ from insights.insights.doctype.insights_chart_v3.chart_drill import (
 from insights.insights.doctype.insights_dashboard_v3.insights_dashboard_v3 import (
     can_filter_card,
     card_filter_source,
-    current_previews,
     filter_default_value,
     route_filters,
 )
@@ -86,7 +86,7 @@ def read_rate_limit(guest_limit: int):
     def decorate(fn):
         limited = rate_limit(limit=limit, seconds=60, **PER_USER)(fn)
 
-        @wraps(fn)
+        @wraps(limited)
         def wrapper(*args, **kwargs):
             if get_preview_key() or (frappe.session.user != "Guest" and not PER_USER):
                 return fn(*args, **kwargs)
@@ -148,7 +148,7 @@ def get_dashboard(dashboard: str, surface: str | None = None):
     }
 
 
-@frappe.whitelist(methods=["POST"])
+@frappe.whitelist(methods=["POST"], **ALLOW_WEBSITE_USER)
 def get_dashboards() -> list[dict]:
     """The dashboards this user may open, by title, as the Dashboards list
     draws its cards: what the app lists for a reader with no Insights role.
@@ -176,7 +176,7 @@ def get_dashboards() -> list[dict]:
     ]
     _enrich_dashboards(dashboards)
     for dashboard in dashboards:
-        dashboard.owner_name = frappe.utils.get_fullname(dashboard.pop("owner"))
+        dashboard.pop("owner")
         for field in (
             "workbook",
             "workbook_title",
@@ -190,20 +190,18 @@ def get_dashboards() -> list[dict]:
     return dashboards
 
 
-@frappe.whitelist(methods=["GET"])
+@frappe.whitelist(methods=["GET"], **ALLOW_WEBSITE_USER)
 def get_dashboard_preview(dashboard: str):
     """A dashboard's preview image, while every reader sees the same rows on it.
 
     The file belongs to no document, so this is the only way to it
     (`create_preview_file`). Sharing a dashboard takes its preview away at
-    once, here and in the list (`same_rows_for_every_reader`), and so does a
-    change to a chart or query on it (`current_previews`).
+    once, here and in the list (`same_rows_for_every_reader`).
     """
     name = resolve_for_read(DASHBOARD, dashboard)
-    if name not in same_rows_for_every_reader([name]) or name not in current_previews([name]):
-        not_found()
-
     preview_image = frappe.db.get_value(DASHBOARD, name, "preview_image")
+    if not preview_image or name not in same_rows_for_every_reader([name]):
+        not_found()
 
     file = frappe.get_doc("File", {"file_url": preview_image.partition("?")[0], "is_private": 1})
     frappe.response.update(
@@ -216,7 +214,7 @@ def get_dashboard_preview(dashboard: str):
 
 # POST, as every new endpoint: its CSRF token keeps another site from making a
 # signed-in reader's browser start a render here
-@frappe.whitelist(methods=["POST"])
+@frappe.whitelist(methods=["POST"], **ALLOW_WEBSITE_USER)
 @rate_limit(limit=10, seconds=60, **PER_USER)
 def get_dashboard_image(dashboard: str, filters: dict | str | None = None, width: int = 1280):
     """The whole dashboard as the caller sees it, as a JPEG download.
@@ -368,6 +366,8 @@ def chart_answer(
         # charts omit the key
         **({"sparkline": result["sparkline"]} if result.get("sparkline") else {}),
         **({"comparison_rows": result["comparison_rows"]} if result.get("comparison_rows") else {}),
+        # a Table's Total row, where the rows sent do not add up to it
+        **({"totals": result["totals"]} if result.get("totals") else {}),
         # which of the reader's permissions narrowed these rows, so the card
         # can say the number is not the total
         **result["scope"],
